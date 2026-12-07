@@ -12,16 +12,21 @@ import (
 	commithooks "github.com/saywich/tripgo/internal/model"
 )
 
-type Usecase struct {
-	repo    tripRepository
-	tx      txManager
-	history historyRepository
-	logger  *slog.Logger
-	counter metric.Int64Counter
+type publisher interface {
+	TripCompleted(context.Context, model.Trip)
 }
 
-func New(repo tripRepository, tx txManager, history historyRepository, logger *slog.Logger, counter metric.Int64Counter) *Usecase {
-	return &Usecase{repo, tx, history, logger, counter}
+type Usecase struct {
+	repo       tripRepository
+	tx         txManager
+	history    historyRepository
+	logger     *slog.Logger
+	counter    metric.Int64Counter
+	publishers []publisher
+}
+
+func New(repo tripRepository, tx txManager, history historyRepository, logger *slog.Logger, counter metric.Int64Counter, publishers ...publisher) *Usecase {
+	return &Usecase{repo, tx, history, logger, counter, publishers}
 }
 
 func (u *Usecase) Execute(ctx context.Context, id uuid.UUID) (model.Trip, error) {
@@ -44,7 +49,14 @@ func (u *Usecase) Execute(ctx context.Context, id uuid.UUID) (model.Trip, error)
 		if err := u.history.Create(ctx, id, model.Active, model.Completed, "Trip finished"); err != nil {
 			return err
 		}
-		commithooks.AfterCommit(ctx, func() { u.counter.Add(ctx, 1); u.logger.InfoContext(ctx, "trip finish", "trip_id", result.ID) })
+		commithooks.AfterCommit(ctx, func() {
+			u.counter.Add(ctx, 1)
+			u.logger.InfoContext(ctx, "trip finish", "trip_id", result.ID)
+
+			for _, publisher := range u.publishers {
+				publisher.TripCompleted(ctx, result)
+			}
+		})
 		return nil
 	})
 	if err != nil {

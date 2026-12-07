@@ -27,6 +27,8 @@ var requiredVariables = [...]string{
 
 type Config struct {
 	Positions               Positions
+	Events                  Events
+	GRPCAddress             string
 	HTTPAddress             string
 	HTTPReadTimeout         time.Duration
 	HTTPReadHeaderTimeout   time.Duration
@@ -172,6 +174,14 @@ func ParseEnv() (*Config, error) {
 		return nil, err
 	}
 
+	events, err := parseEvents()
+	if err != nil {
+		return nil, err
+	}
+
+	config.GRPCAddress = envOr("GRPC_ADDR", ":9091")
+	config.Events = events
 	config.Positions = positions
+
 	return &config, nil
 }
