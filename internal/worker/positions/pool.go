@@ -78,7 +78,7 @@ func (p *Pool) Start(ctx context.Context, ticks ticker) func(context.Context) er
 
 		p.logger.InfoContext(scanCtx, "position scanner started")
 		defer p.logger.InfoContext(scanCtx, "position scanner stopped")
-		
+
 		p.scan(scanCtx, ticks)
 	}()
 
