@@ -14,9 +14,11 @@ import (
 
 	api "github.com/saywich/tripgo/internal/domain/trip"
 	"github.com/saywich/tripgo/internal/infra/postgres/transaction"
+	"github.com/saywich/tripgo/internal/model"
 )
 
 type Repository struct {
+	invalidate   func(context.Context, api.ID)
 	pool         *pgxpool.Pool
 	queryTimeout time.Duration
 }
@@ -113,6 +115,7 @@ func (r *Repository) Create(
 		return api.Trip{}, fmt.Errorf("create trip: %w", err)
 	}
 
+	r.changed(ctx, trip.ID)
 	return trip, nil
 }
 
@@ -236,5 +239,14 @@ func (r *Repository) Finish(
 		return api.Trip{}, fmt.Errorf("finish trip: %w", err)
 	}
 
+	r.changed(ctx, trip.ID)
 	return trip, nil
+}
+
+func (r *Repository) OnChange(fn func(context.Context, api.ID)) { r.invalidate = fn }
+
+func (r *Repository) changed(ctx context.Context, id api.ID) {
+	if r.invalidate != nil {
+		model.AfterCommit(ctx, func() { r.invalidate(ctx, id) })
+	}
 }

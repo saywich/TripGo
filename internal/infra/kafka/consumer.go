@@ -18,6 +18,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/saywich/tripgo/internal/domain/trip"
+	"github.com/saywich/tripgo/internal/infra/resilience"
 )
 
 type commandHandler interface {
@@ -25,6 +26,7 @@ type commandHandler interface {
 }
 
 type Consumer struct {
+	policy  resilience.Policy
 	brokers []string
 	topic   string
 	dlq     string
@@ -37,7 +39,7 @@ type Consumer struct {
 	admin   *kadm.Client
 }
 
-func NewConsumer(brokers []string, topic, dlq, group string, client *kgo.Client, handler commandHandler, logger *slog.Logger, meter metric.Meter) (*Consumer, error) {
+func NewConsumer(brokers []string, topic, dlq, group string, client *kgo.Client, handler commandHandler, logger *slog.Logger, meter metric.Meter, policy resilience.Policy) (*Consumer, error) {
 	total, err := meter.Int64Counter("tripgo.commands.consumed")
 	if err != nil {
 		return nil, err
@@ -49,7 +51,7 @@ func NewConsumer(brokers []string, topic, dlq, group string, client *kgo.Client,
 	}
 
 	return &Consumer{
-		brokers: brokers, topic: topic, dlq: dlq, group: group, client: client, handler: handler,
+		brokers: brokers, topic: topic, dlq: dlq, group: group, policy: policy, client: client, handler: handler,
 		logger: logger, total: total, lag: lag, admin: kadm.NewClient(client),
 	}, nil
 }
@@ -204,7 +206,7 @@ func (c *Consumer) process(ctx context.Context, record *kgo.Record) error {
 		dlq := deadLetter(c.dlq, record, err, time.Now())
 		otel.GetTextMapPropagator().Inject(ctx, headerCarrier{&dlq.Headers})
 		publishCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		publishErr := c.client.ProduceSync(publishCtx, dlq).FirstErr()
+		publishErr := publish(publishCtx, c.client, c.policy, dlq)
 		cancel()
 		if publishErr != nil {
 			return fmt.Errorf("publish command to DLQ: %w", publishErr)

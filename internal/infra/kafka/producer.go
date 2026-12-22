@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -16,15 +18,17 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/saywich/tripgo/internal/domain/trip"
+	"github.com/saywich/tripgo/internal/infra/resilience"
 )
 
 const completedType = "trip.completed"
 
 type sender interface {
-	ProduceSync(context.Context, ...*kgo.Record) kgo.ProduceResults
+	Produce(context.Context, *kgo.Record, func(*kgo.Record, error))
 }
 
 type Producer struct {
+	policy   resilience.Policy
 	client   sender
 	topic    string
 	logger   *slog.Logger
@@ -45,10 +49,10 @@ type completedEvent struct {
 }
 
 func NewClient(brokers []string) (*kgo.Client, error) {
-	return kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.RecordDeliveryTimeout(3*time.Second))
+	return kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.RecordRetries(0), kgo.RecordDeliveryTimeout(3*time.Second))
 }
 
-func NewProducer(client sender, topic string, logger *slog.Logger, meter metric.Meter) (*Producer, error) {
+func NewProducer(client sender, topic string, logger *slog.Logger, meter metric.Meter, policy resilience.Policy) (*Producer, error) {
 	total, err := meter.Int64Counter("tripgo.events.published")
 	if err != nil {
 		return nil, err
@@ -59,11 +63,11 @@ func NewProducer(client sender, topic string, logger *slog.Logger, meter metric.
 		return nil, err
 	}
 
-	return &Producer{client: client, topic: topic, logger: logger, total: total, duration: duration}, nil
+	return &Producer{policy: policy, client: client, topic: topic, logger: logger, total: total, duration: duration}, nil
 }
 
 func (p *Producer) TripCompleted(ctx context.Context, value trip.Trip) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
 	started := time.Now()
@@ -75,7 +79,7 @@ func (p *Producer) TripCompleted(ctx context.Context, value trip.Trip) {
 	record, err := completedRecord(p.topic, value, started)
 	if err == nil {
 		otel.GetTextMapPropagator().Inject(ctx, headerCarrier{&record.Headers})
-		err = p.client.ProduceSync(ctx, record).FirstErr()
+		err = publish(ctx, p.client, p.policy, record)
 	}
 
 	result := "ok"
@@ -148,4 +152,23 @@ func (c headerCarrier) Keys() []string {
 	}
 
 	return keys
+}
+
+func publish(ctx context.Context, client sender, policy resilience.Policy, record *kgo.Record) error {
+	return policy.Do(ctx, func(ctx context.Context) (bool, time.Duration, error) {
+		copyRecord := *record
+		// An in-flight idempotent write can outlive ctx. Let its callback finish
+		// without blocking the caller or starting a second write after expiry.
+		done := make(chan error, 1)
+		client.Produce(ctx, &copyRecord, func(_ *kgo.Record, err error) { done <- err })
+		var err error
+		select {
+		case <-ctx.Done():
+			return false, -1, ctx.Err()
+		case err = <-done:
+		}
+		var network net.Error
+		retry := kerr.IsRetriable(err) || errors.Is(err, kgo.ErrRecordTimeout) || errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &network) && network.Timeout())
+		return retry, -1, err
+	})
 }

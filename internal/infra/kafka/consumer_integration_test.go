@@ -21,6 +21,7 @@ import (
 	"github.com/saywich/tripgo/internal/consumer/tripcommands"
 	"github.com/saywich/tripgo/internal/infra/kafka"
 	"github.com/saywich/tripgo/internal/infra/postgres/transaction"
+	"github.com/saywich/tripgo/internal/infra/resilience"
 	repository "github.com/saywich/tripgo/internal/repository/trip"
 	"github.com/saywich/tripgo/internal/usecase/trip/create"
 )
@@ -73,7 +74,7 @@ func TestConsumeTripCommand(t *testing.T) {
 	createTrip := create.New(trips, tx, history, logger, created)
 	handler := tripcommands.New(createTrip, tx, trips)
 
-	consumer, err := kafka.NewConsumer(strings.Split(brokers, ","), commands, dlq, group, client, handler, logger, meter)
+	consumer, err := kafka.NewConsumer(strings.Split(brokers, ","), commands, dlq, group, client, handler, logger, meter, resilience.Policy{Attempts: 3})
 	if err != nil {
 		t.Fatal(err)
 	}

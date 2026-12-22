@@ -55,6 +55,7 @@ func (r *Repository) UpdateLastPosition(ctx context.Context, id model.ID, at tim
 		return fmt.Errorf("update last position: %w", err)
 	}
 
+	r.changed(ctx, id)
 	return nil
 }
 

@@ -20,8 +20,8 @@ func (f handleFunc) Handle(ctx context.Context, body []byte) (bool, error) {
 
 type senderFunc func(context.Context, ...*kgo.Record) kgo.ProduceResults
 
-func (f senderFunc) ProduceSync(ctx context.Context, records ...*kgo.Record) kgo.ProduceResults {
-	return f(ctx, records...)
+func (f senderFunc) Produce(ctx context.Context, record *kgo.Record, callback func(*kgo.Record, error)) {
+	callback(record, f(ctx, record).FirstErr())
 }
 
 func TestPartitionMovesPastDeadLetter(t *testing.T) {

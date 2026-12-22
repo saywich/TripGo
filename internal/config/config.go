@@ -27,6 +27,7 @@ var requiredVariables = [...]string{
 
 type Config struct {
 	Positions               Positions
+	Resilience              Resilience
 	Events                  Events
 	GRPCAddress             string
 	HTTPAddress             string
@@ -182,6 +183,10 @@ func ParseEnv() (*Config, error) {
 	config.GRPCAddress = envOr("GRPC_ADDR", ":9091")
 	config.Events = events
 	config.Positions = positions
+	config.Resilience, err = parseResilience()
+	if err != nil {
+		return nil, err
+	}
 
 	return &config, nil
 }

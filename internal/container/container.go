@@ -23,6 +23,7 @@ import (
 	finishhttp "github.com/saywich/tripgo/internal/http/trip/finish"
 	gethttp "github.com/saywich/tripgo/internal/http/trip/get"
 	positionshttp "github.com/saywich/tripgo/internal/http/trip/positions"
+	"github.com/saywich/tripgo/internal/infra/cache"
 	"github.com/saywich/tripgo/internal/infra/kafka"
 	"github.com/saywich/tripgo/internal/infra/postgres/transaction"
 	"github.com/saywich/tripgo/internal/infra/telemetry"
@@ -116,17 +117,24 @@ func New(ctx context.Context, c *config.Config) (*Container, error) {
 		return closeDatabaseAndTelemetry(ctx)
 	}
 
-	producer, err := kafka.NewProducer(broker, c.Events.EventsTopic, logger, meter)
+	cfg := c.Resilience
+	cached, err := cache.New(cfg.Shards, cfg.Entries, cfg.TTL, trips.SearchByID, meter)
+	if err != nil {
+		_ = closeAll(ctx)
+		return nil, err
+	}
+	trips.OnChange(cached.Invalidate)
+	producer, err := kafka.NewProducer(broker, c.Events.EventsTopic, logger, meter, cfg.Retry)
 	if err != nil {
 		_ = closeAll(ctx)
 		return nil, err
 	}
 
 	createTrip := createuc.New(trips, tx, history, logger, created)
-	getTrip := getuc.New(trips)
+	getTrip := getuc.New(cached)
 	finishTrip := finishuc.New(trips, tx, history, logger, completed, producer)
 	commandConsumer, err := kafka.NewConsumer(c.Events.Brokers, c.Events.CommandsTopic, c.Events.DeadLetterTopic,
-		c.Events.ConsumerGroup, broker, tripcommands.New(createTrip, tx, trips), logger, meter)
+		c.Events.ConsumerGroup, broker, tripcommands.New(createTrip, tx, trips), logger, meter, cfg.Retry)
 	if err != nil {
 		_ = closeAll(ctx)
 		return nil, err
@@ -169,7 +177,7 @@ func New(ctx context.Context, c *config.Config) (*Container, error) {
 		return nil, err
 	}
 
-	pushClient, err := push.New(positionConfig.PushAddress, positionConfig.RequestTimeout, positionTracer, otel.GetTextMapPropagator(), meter, logger)
+	pushClient, err := push.New(cfg, positionConfig.PushAddress, positionConfig.RequestTimeout, positionTracer, otel.GetTextMapPropagator(), meter, logger)
 	if err != nil {
 		_ = closeAll(ctx)
 		return nil, err
@@ -222,6 +230,8 @@ func New(ctx context.Context, c *config.Config) (*Container, error) {
 	lifetime := context.WithoutCancel(ctx)
 	stopPositions := positionPool.Start(lifetime, positions.ClockTicker{Ticker: time.NewTicker(positionConfig.CheckInterval)})
 	idemCtx, stopIdempotency := context.WithCancel(lifetime)
+	cacheDone := make(chan struct{})
+	go func() { defer close(cacheDone); cached.Run(idemCtx) }()
 	idemDone := make(chan struct{})
 
 	go func() {
@@ -245,6 +255,7 @@ func New(ctx context.Context, c *config.Config) (*Container, error) {
 			stopIdempotency()
 			err := stopPositions(ctx)
 			<-idemDone
+			<-cacheDone
 
 			consumerErr := stopConsumer(ctx)
 
