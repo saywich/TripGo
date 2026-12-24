@@ -11,14 +11,20 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.opentelemetry.io/otel"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/health"
 
 	"github.com/saywich/tripgo/internal/config"
+	"github.com/saywich/tripgo/internal/consumer/tripcommands"
 	"github.com/saywich/tripgo/internal/gateway/push"
+	tripgrpc "github.com/saywich/tripgo/internal/grpc/trip"
 	"github.com/saywich/tripgo/internal/http/middleware"
 	createhttp "github.com/saywich/tripgo/internal/http/trip/create"
 	finishhttp "github.com/saywich/tripgo/internal/http/trip/finish"
 	gethttp "github.com/saywich/tripgo/internal/http/trip/get"
 	positionshttp "github.com/saywich/tripgo/internal/http/trip/positions"
+	"github.com/saywich/tripgo/internal/infra/cache"
+	"github.com/saywich/tripgo/internal/infra/kafka"
 	"github.com/saywich/tripgo/internal/infra/postgres/transaction"
 	"github.com/saywich/tripgo/internal/infra/telemetry"
 	repo "github.com/saywich/tripgo/internal/repository/trip"
@@ -31,9 +37,11 @@ import (
 )
 
 type Container struct {
-	Server *http.Server
-	Logger *slog.Logger
-	Close  func(context.Context) error
+	Server     *http.Server
+	GRPC       *grpc.Server
+	GRPCHealth *health.Server
+	Logger     *slog.Logger
+	Close      func(context.Context) error
 }
 
 func New(ctx context.Context, c *config.Config) (*Container, error) {
@@ -97,6 +105,41 @@ func New(ctx context.Context, c *config.Config) (*Container, error) {
 		return nil, err
 	}
 
+	broker, err := kafka.NewClient(c.Events.Brokers)
+	if err != nil {
+		_ = closeAll(ctx)
+		return nil, err
+	}
+
+	closeDatabaseAndTelemetry := closeAll
+	closeAll = func(ctx context.Context) error {
+		broker.Close()
+		return closeDatabaseAndTelemetry(ctx)
+	}
+
+	cfg := c.Resilience
+	cached, err := cache.New(cfg.Shards, cfg.Entries, cfg.TTL, trips.SearchByID, meter)
+	if err != nil {
+		_ = closeAll(ctx)
+		return nil, err
+	}
+	trips.OnChange(cached.Invalidate)
+	producer, err := kafka.NewProducer(broker, c.Events.EventsTopic, logger, meter, cfg.Retry)
+	if err != nil {
+		_ = closeAll(ctx)
+		return nil, err
+	}
+
+	createTrip := createuc.New(trips, tx, history, logger, created)
+	getTrip := getuc.New(cached)
+	finishTrip := finishuc.New(trips, tx, history, logger, completed, producer)
+	commandConsumer, err := kafka.NewConsumer(c.Events.Brokers, c.Events.CommandsTopic, c.Events.DeadLetterTopic,
+		c.Events.ConsumerGroup, broker, tripcommands.New(createTrip, tx, trips), logger, meter, cfg.Retry)
+	if err != nil {
+		_ = closeAll(ctx)
+		return nil, err
+	}
+
 	router := chi.NewRouter()
 	router.Get("/health", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -117,13 +160,13 @@ func New(ctx context.Context, c *config.Config) (*Container, error) {
 		"POST",
 		"/api/v1/trips",
 		middleware.NewIdempotencyMiddleware(tx, idem).
-			Wrap(createhttp.New(createuc.New(trips, tx, history, logger, created))),
+			Wrap(createhttp.New(createTrip)),
 	)
-	router.Method("GET", "/api/v1/trips/{tripID}", gethttp.New(getuc.New(trips)))
+	router.Method("GET", "/api/v1/trips/{tripID}", gethttp.New(getTrip))
 	router.Method(
 		"POST",
 		"/api/v1/trips/{tripID}/finish",
-		finishhttp.New(finishuc.New(trips, tx, history, logger, completed)))
+		finishhttp.New(finishTrip))
 
 	positionConfig := c.Positions
 	positionTracer := otel.Tracer("trip-service/positions")
@@ -134,7 +177,7 @@ func New(ctx context.Context, c *config.Config) (*Container, error) {
 		return nil, err
 	}
 
-	pushClient, err := push.New(positionConfig.PushURL, positionConfig.RequestTimeout, positionTracer, otel.GetTextMapPropagator())
+	pushClient, err := push.New(cfg, positionConfig.PushAddress, positionConfig.RequestTimeout, positionTracer, otel.GetTextMapPropagator(), meter, logger)
 	if err != nil {
 		_ = closeAll(ctx)
 		return nil, err
@@ -149,19 +192,27 @@ func New(ctx context.Context, c *config.Config) (*Container, error) {
 		Priority:       positionConfig.Priority,
 	}, logger, positionTracer, meter)
 	if err != nil {
-		pushClient.Close()
+		_ = pushClient.Close()
 		_ = closeAll(ctx)
 		return nil, err
 	}
 
-	positionsHandler := positionshttp.New(positionsuc.New(trips, tx, positionPool, saved, time.Now), logger)
+	positionUsecase := positionsuc.New(trips, tx, positionPool, saved, time.Now)
+	positionsHandler := positionshttp.New(positionUsecase, logger)
 	const positionsRoute = "/api/v1/trips/{tripID}/positions"
 	router.Get(positionsRoute, positionsHandler.List)
 	router.Post(positionsRoute, positionsHandler.Save)
 
+	grpcServer, grpcHealth, err := tripgrpc.Transport(tripgrpc.New(createTrip, getTrip, finishTrip, positionUsecase), logger, meter)
+	if err != nil {
+		_ = pushClient.Close()
+		_ = closeAll(ctx)
+		return nil, err
+	}
+
 	handler, err := middleware.Wrap(router, logger, meter)
 	if err != nil {
-		pushClient.Close()
+		_ = pushClient.Close()
 		_ = closeAll(ctx)
 
 		return nil, err
@@ -174,9 +225,13 @@ func New(ctx context.Context, c *config.Config) (*Container, error) {
 		handler.ServeHTTP(w, r)
 	})
 
+	stopConsumer := commandConsumer.Start(ctx)
+
 	lifetime := context.WithoutCancel(ctx)
 	stopPositions := positionPool.Start(lifetime, positions.ClockTicker{Ticker: time.NewTicker(positionConfig.CheckInterval)})
 	idemCtx, stopIdempotency := context.WithCancel(lifetime)
+	cacheDone := make(chan struct{})
+	go func() { defer close(cacheDone); cached.Run(idemCtx) }()
 	idemDone := make(chan struct{})
 
 	go func() {
@@ -193,14 +248,18 @@ func New(ctx context.Context, c *config.Config) (*Container, error) {
 			WriteTimeout:      c.HTTPWriteTimeout,
 			IdleTimeout:       c.HTTPIdleTimeout,
 		},
-		Logger: logger,
+		GRPC:       grpcServer,
+		GRPCHealth: grpcHealth,
+		Logger:     logger,
 		Close: func(ctx context.Context) error {
 			stopIdempotency()
 			err := stopPositions(ctx)
 			<-idemDone
+			<-cacheDone
 
-			pushClient.Close()
-			return errors.Join(err, closeAll(ctx))
+			consumerErr := stopConsumer(ctx)
+
+			return errors.Join(err, consumerErr, pushClient.Close(), closeAll(ctx))
 		},
 	}, nil
 }

@@ -55,6 +55,7 @@ func (r *Repository) UpdateLastPosition(ctx context.Context, id model.ID, at tim
 		return fmt.Errorf("update last position: %w", err)
 	}
 
+	r.changed(ctx, id)
 	return nil
 }
 
@@ -123,7 +124,7 @@ func (r *Repository) StaleTrips(ctx context.Context, age time.Duration, after *m
 		Select("id", "driver_id", lastActivity).
 		From("trips").
 		Where("status = 'active'").
-		Where(lastActivity + " < now() - ?::interval", interval).
+		Where(lastActivity+" < now() - ?::interval", interval).
 		OrderBy(lastActivity, "id")
 
 	if after != nil {

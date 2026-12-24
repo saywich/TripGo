@@ -65,7 +65,7 @@ func (q *queue) offer(t *task) (enqueueResult, *task) {
 
 	q.pending[t.trip.ID] = t
 	q.wake()
-	
+
 	return queued, evicted
 }
 

@@ -27,7 +27,7 @@ test:
 	go tool cover -func=coverage.out
 
 test-integration:
-	go test -race -tags=integration ./internal/repository/...
+	go test -race -tags=integration ./internal/repository/... ./internal/infra/kafka
 
 lint:
 	golangci-lint run
@@ -39,3 +39,16 @@ generate:
 	  -package api \
 	  -o internal/generated/api.gen.go \
 	  contracts/openapi/trip-service.openapi.yaml
+
+	$(MAKE) generate-proto
+
+.PHONY: generate-proto
+generate-proto:
+	@set -e; tools_dir=$$(mktemp -d); trap 'rm -r "$$tools_dir"' EXIT; \
+	go build -o "$$tools_dir/" google.golang.org/protobuf/cmd/protoc-gen-go google.golang.org/grpc/cmd/protoc-gen-go-grpc; \
+	protoc -I contracts/proto \
+	  --plugin=protoc-gen-go="$$tools_dir/protoc-gen-go" \
+	  --plugin=protoc-gen-go-grpc="$$tools_dir/protoc-gen-go-grpc" \
+	  --go_out=internal/generated --go_opt=paths=source_relative \
+	  --go-grpc_out=internal/generated --go-grpc_opt=paths=source_relative \
+	  contracts/proto/trip/v1/trip_service.proto contracts/proto/push/v1/push.proto

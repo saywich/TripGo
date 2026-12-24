@@ -16,14 +16,14 @@ type Positions struct {
 	QueueSize      int
 	BatchSize      int
 	Priority       bool
-	PushURL        string
+	PushAddress    string
 }
 
 func parsePositions() (Positions, error) {
 	var cfg Positions
-	cfg.PushURL = strings.TrimSpace(os.Getenv("PUSH_HTTP_URL"))
-	if cfg.PushURL == "" {
-		return cfg, fmt.Errorf("PUSH_HTTP_URL is required")
+	cfg.PushAddress = strings.TrimSpace(os.Getenv("PUSH_GRPC_ADDR"))
+	if cfg.PushAddress == "" {
+		return cfg, fmt.Errorf("PUSH_GRPC_ADDR is required")
 	}
 
 	for _, option := range []struct {

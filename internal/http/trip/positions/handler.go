@@ -96,6 +96,8 @@ func decodePosition(body io.Reader, id trip.ID) (trip.Position, error) {
 	}
 
 	decoder := json.NewDecoder(body)
+	decoder.DisallowUnknownFields()
+
 	if err := decoder.Decode(&input); err != nil {
 		return trip.Position{}, &trip.ValidationError{Field: "body", Message: "invalid position JSON"}
 	}
